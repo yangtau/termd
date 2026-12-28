@@ -1421,7 +1421,7 @@ impl Viewer {
         };
         let hints = match (&self.search, self.scrolling_tables(self.scroll.round() as u32).next()) {
             (Some(search), _) => format!("/{} · n/N next/previous · / search · Esc clear", search.query),
-            (None, Some(_)) => "j/k scroll · h/l or shift+wheel scroll the table · / search · e edit · q quit".into(),
+            (None, Some(_)) => "j/k scroll · h/l or shift+wheel scroll sideways · / search · e edit · q quit".into(),
             (None, None) => "j/k scroll · space/b page · / search · e edit · y copy code · q quit".into(),
         };
         let link = match self.hover {

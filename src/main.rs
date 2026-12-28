@@ -13,6 +13,7 @@ mod font_cache;
 mod fonts;
 mod highlight;
 mod kitty;
+mod mermaid;
 mod open;
 mod serve;
 mod source;

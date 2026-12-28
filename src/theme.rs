@@ -136,6 +136,34 @@ impl Theme {
         }
     }
 
+    /// Color number `i` for things that only differ (the slices of a pie).
+    /// The hues of highlighted code, moved a little towards the page.
+    pub fn series(&self, i: usize) -> Rgb {
+        const DARK: [Rgb; 8] = [
+            Rgb(0x7f, 0xb0, 0xf5),
+            Rgb(0xe2, 0xbd, 0x7a),
+            Rgb(0x93, 0xcf, 0x8d),
+            Rgb(0xc7, 0x9b, 0xf2),
+            Rgb(0xf0, 0x93, 0x88),
+            Rgb(0x5f, 0xc9, 0xc4),
+            Rgb(0xf2, 0xa0, 0xcb),
+            Rgb(0xa0, 0xa8, 0xb8),
+        ];
+        const LIGHT: [Rgb; 8] = [
+            Rgb(0x3b, 0x7d, 0xd8),
+            Rgb(0xd9, 0x9a, 0x2b),
+            Rgb(0x3f, 0x9b, 0x5f),
+            Rgb(0x98, 0x5b, 0xcf),
+            Rgb(0xd9, 0x5f, 0x52),
+            Rgb(0x2b, 0x9f, 0xa8),
+            Rgb(0xd0, 0x62, 0x9b),
+            Rgb(0x7a, 0x82, 0x90),
+        ];
+        let color = if self.dark { DARK[i % 8] } else { LIGHT[i % 8] };
+        // Further rounds are paler.
+        color.mix(self.paper, 0.1 + 0.25 * (i / 8).min(2) as f32)
+    }
+
     /// `color` as it looks on the page: blended with the background if that
     /// is known, so that it does not depend on how the terminal blends.
     pub fn solid(&self, color: Rgba) -> Rgba {
