@@ -3610,10 +3610,11 @@ After.
         assert!(find(&doc, "number 0").1 < find(&doc, "number 19").1);
     }
 
-    /// The diagrams of the demo document that are supported.
-    fn demo_diagrams() -> impl Iterator<Item = &'static str> {
-        let blocks = include_str!("../examples/demo.md").split("```mermaid\n").skip(1);
-        blocks.filter_map(|block| block.split("```").next()).filter(|code| !code.starts_with("gantt"))
+    /// A diagram of every kind. (Not read from examples/: a Nix build only
+    /// gets src/.)
+    fn sample_diagrams() -> impl Iterator<Item = &'static str> {
+        let blocks = include_str!("mermaid/samples.md").split("```mermaid\n").skip(1);
+        blocks.filter_map(|block| block.split("```").next())
     }
 
     /// Whatever is typed while a diagram is edited must not bring down the
@@ -3621,7 +3622,7 @@ After.
     #[test]
     fn broken_diagrams_do_no_harm() {
         let Some(mut eng) = engine() else { return };
-        let samples = demo_diagrams();
+        let samples = sample_diagrams();
         let mut seed = 7u64;
         let mut random = |n: usize| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -3662,7 +3663,7 @@ After.
             }
             println!("{name}: {:.2?}, of that parsing {:.2?}", start.elapsed() / runs, (start.elapsed() - layout) / runs);
         };
-        for code in demo_diagrams() {
+        for code in sample_diagrams() {
             time(code.lines().next().unwrap(), code);
         }
         for (n, more) in [(30, 10), (100, 30), (200, 60), (400, 400)] {
