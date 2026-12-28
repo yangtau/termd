@@ -43,8 +43,9 @@ const SANS: &[&str] = &[
     "Arial",
 ];
 
-/// Body text. Charter is the closest thing macOS ships to a contemporary
-/// text serif and is a static font; the variable New York comes after it.
+/// Serif body text (`--serif`). Charter is the closest thing macOS ships to a
+/// contemporary text serif and is a static font; the variable New York comes
+/// after it.
 const SERIF: &[&str] = &[
     "Charter",
     "Iowan Old Style",
@@ -188,7 +189,7 @@ impl Family {
 /// What a piece of text is set in.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Face {
-    /// Running text and headings: a serif, unless the user chose otherwise.
+    /// Running text and headings: the sans-serif UI font, unless the user chose otherwise.
     Body,
     /// Labels around the text (front matter, the language of a code block).
     Ui,
@@ -202,8 +203,8 @@ pub struct Choice<'a> {
     pub body: Option<&'a str>,
     /// Family for code.
     pub mono: Option<&'a str>,
-    /// Set body text in the sans-serif UI font instead of a serif.
-    pub sans: bool,
+    /// Set body text in a serif face instead of the sans-serif UI font.
+    pub serif: bool,
 }
 
 pub struct Fonts {
@@ -465,12 +466,12 @@ impl Fonts {
         let ui_cjk = first_installed(all, [fc_cjk.as_deref()], &cjk_candidates(false));
         let mono = first_installed(all, [choice.mono, fc_mono.as_deref()], MONO);
         let chosen = first_installed(all, [choice.body], &[]);
-        let (serif, serif_cjk) = match choice.sans {
-            true => (None, None),
-            false => (
+        let (serif, serif_cjk) = match choice.serif {
+            true => (
                 first_installed(all, [fc_serif.as_deref()], SERIF),
                 first_installed(all, [fc_cjk_serif.as_deref()], &cjk_candidates(true)),
             ),
+            false => (None, None),
         };
 
         let unknown = |name: &str| Family { name: name.into(), weights: vec![], variable: None };

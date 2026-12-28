@@ -20,7 +20,7 @@ local uv = vim.uv or vim.loop
 
 ---@class termd.Config
 local defaults = {
-  -- The termd executable, and arguments for every page (e.g. { "--sans" }).
+  -- The termd executable, and arguments for every page (e.g. { "--serif" }).
   cmd = "termd",
   args = {},
   -- Milliseconds the page takes to catch up when it has more than a row to

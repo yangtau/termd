@@ -75,9 +75,9 @@ environment.systemPackages = [ inputs.termd.packages.${pkgs.system}.default ];
   强制指定的明暗和终端实际背景相反时，才会画一块不透明的页面底色。
   文字边缘和代码块之类的浅色底是按终端报告的背景色预先混合好的，
   所以终端设置了半透明或背景图时，这些地方会是不透明的纯色。
-- `--font NAME`、`--mono-font NAME`：指定正文和代码字体。正文默认用衬线字体
-  （macOS 上是 Charter + 宋体，Linux 上问 fontconfig），中文字体按 `LANG` 选简体 / 繁体 / 日文 / 韩文字形。
-- `--sans`：正文改用系统界面的无衬线字体（macOS 上是 SF + PingFang）。
+- `--font NAME`、`--mono-font NAME`：指定正文和代码字体。正文默认用系统界面的无衬线字体
+  （macOS 上是 SF + PingFang，Linux 上问 fontconfig），中文字体按 `LANG` 选简体 / 繁体 / 日文 / 韩文字形。
+- `--serif`：正文改用衬线字体（macOS 上是 Charter + 宋体）。
 - `--zoom 1.2`：初始缩放。不缩放时正文和终端自己的字差不多大，并随终端字号变化（HiDPI 屏幕上也清晰）；
   查看时按 `+` / `-` / `0` 放大、缩小、还原。
 - `--no-smooth-scroll`：滚动时直接跳到目标位置，不做动画（比如通过很慢的 SSH 连接使用时）。
@@ -138,7 +138,7 @@ environment.systemPackages = [ inputs.termd.packages.${pkgs.system}.default ];
   opts = {
     -- 下面都是默认值
     cmd = "termd",        -- termd 可执行文件
-    args = {},            -- 额外参数，比如 { "--sans", "--zoom", "0.9" }
+    args = {},            -- 额外参数，比如 { "--serif", "--zoom", "0.9" }
     smooth = 120,         -- 页面滚到位用的毫秒数；0 表示直接跳
     cell_size = nil,      -- 终端没报告字符格像素尺寸时手动指定，如 { 10, 21 }
     reader = true,        -- 打开 Markdown 文件时进入阅读模式

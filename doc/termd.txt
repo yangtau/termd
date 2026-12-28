@@ -51,7 +51,7 @@ Calling setup() is optional. The defaults: >lua
 
     require("termd").setup({
       cmd = "termd",        -- the executable
-      args = {},            -- extra arguments, e.g. { "--sans", "--zoom", "0.9" }
+      args = {},            -- extra arguments, e.g. { "--serif", "--zoom", "0.9" }
       smooth = 120,         -- ms the page takes to catch up; 0 jumps
       cell_size = nil,      -- { w, h } pixels, if the terminal does not say
       reader = true,        -- open Markdown files reading (|termd-reader|)

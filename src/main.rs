@@ -43,7 +43,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 1.0)]
     zoom: f32,
 
-    /// Font family for body text (default: a serif text face)
+    /// Font family for body text (default: the sans-serif system UI font)
     #[arg(long)]
     font: Option<String>,
 
@@ -51,8 +51,13 @@ pub struct Cli {
     #[arg(long)]
     mono_font: Option<String>,
 
-    /// Set body text in the sans-serif system UI font instead of a serif
-    #[arg(long)]
+    /// Set body text in a serif face instead of the sans-serif system UI font
+    #[arg(long, overrides_with = "sans")]
+    serif: bool,
+
+    /// Set body text in the sans-serif system UI font (default)
+    #[arg(long, hide = true, overrides_with = "serif")]
+    #[allow(dead_code)]
     sans: bool,
 
     /// Jump instead of animating when scrolling (e.g. over a slow connection)
@@ -132,7 +137,7 @@ fn main() -> Result<()> {
     let engine = |trace: &mut Trace| -> Result<Engine> {
         let installed = scan.join().map_err(|_| anyhow!("scanning the installed fonts failed"))?;
         trace.note(&installed.how);
-        let choice = fonts::Choice { body: cli.font.as_deref(), mono: cli.mono_font.as_deref(), sans: cli.sans };
+        let choice = fonts::Choice { body: cli.font.as_deref(), mono: cli.mono_font.as_deref(), serif: cli.serif };
         let engine = Engine::new(installed, highlighter, &choice);
         trace.note(format!("fonts ready: {}", engine.font_names()));
         Ok(engine)
@@ -211,3 +216,16 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sans_is_default_and_serif_opts_in() {
+        assert!(!Cli::try_parse_from(["termd", "a.md"]).unwrap().serif);
+        assert!(Cli::try_parse_from(["termd", "a.md", "--serif"]).unwrap().serif);
+        assert!(!Cli::try_parse_from(["termd", "a.md", "--sans"]).unwrap().serif);
+        assert!(!Cli::try_parse_from(["termd", "a.md", "--serif", "--sans"]).unwrap().serif);
+        assert!(Cli::try_parse_from(["termd", "a.md", "--sans", "--serif"]).unwrap().serif);
+    }
+}
