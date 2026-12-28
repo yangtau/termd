@@ -13,6 +13,7 @@
 
 use crate::fonts::{Choice, Face, Fonts, Installed};
 use crate::highlight::{Highlighter, Token};
+use crate::mermaid::{self, Diagram, Ink};
 use crate::source::{Lines, TextMap};
 use crate::theme::{Rgb, Rgba, Theme};
 use cosmic_text::{
@@ -24,6 +25,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -67,7 +69,15 @@ pub struct Engine {
     swash: SwashCache,
     highlighter: Highlighter,
     images: HashMap<PathBuf, Option<RgbaImage>>,
+    /// Diagrams drawn so far, by their text, their size in 1/64 pixel and
+    /// whether they were turned (see `Engine::diagram`), so that a resize
+    /// or a reload does not lay them out again. `None` for those that are
+    /// shown as code.
+    diagrams: HashMap<(String, u32, bool), Option<Rc<Diagram>>>,
 }
+
+/// How many diagrams are kept.
+const DIAGRAMS: usize = 256;
 
 pub struct LayoutOpts {
     /// Page width in pixels (the terminal width, or `--width` for export).
@@ -224,12 +234,27 @@ enum Kind {
     Check { x: f32 },
     /// The "copy" symbol in the corner of a code block.
     CopyIcon { x: f32, color: Rgba },
+    /// A shape of a diagram, relative to (`x`, the item's `y` - `dy`): its
+    /// fill, and the color, thickness and length of dashes of its outline.
+    Shape { x: f32, dy: f32, path: tiny_skia::Path, fill: Option<Rgba>, stroke: Option<(Rgba, f32)>, dash: Option<f32> },
+}
+
+/// A diagram on the page.
+struct Figure {
+    y: f32,
+    h: f32,
+    /// The whole block in the source, fences included.
+    src: Range<u32>,
 }
 
 /// A code block, for copying it.
 struct CodeBlock {
-    /// Index of its text in `Layout::items`.
+    /// Index of its text in `Layout::items`, and for a diagram that of its
+    /// last label.
     item: usize,
+    last: usize,
+    /// Its text, if it is not what the page shows (a diagram).
+    text: Option<String>,
     /// Its frame on the page: x, y, width, height.
     frame: [f32; 4],
     /// Where a click copies it: the area around its copy symbol.
@@ -239,7 +264,7 @@ struct CodeBlock {
 }
 
 #[derive(Clone, Default)]
-struct Span {
+pub(crate) struct Span {
     text: String,
     bold: bool,
     italic: bool,
@@ -252,11 +277,11 @@ struct Span {
     src: Range<u32>,
 }
 
-struct TextStyle {
-    size: f32,
-    line_h: f32,
-    face: Face,
-    weight: u16,
+pub(crate) struct TextStyle {
+    pub(crate) size: f32,
+    pub(crate) line_h: f32,
+    pub(crate) face: Face,
+    pub(crate) weight: u16,
 }
 
 fn text_style(size: f32, line_scale: f32) -> TextStyle {
@@ -327,7 +352,7 @@ fn script_runs(text: &str) -> Vec<(&str, bool)> {
     runs
 }
 
-fn make_buffer(eng: &mut Engine, spans: &[Span], st: &TextStyle, width: Option<f32>) -> Buffer {
+pub(crate) fn make_buffer(eng: &mut Engine, spans: &[Span], st: &TextStyle, width: Option<f32>) -> Buffer {
     let fonts = &eng.fonts;
     let mut buf = Buffer::new(&mut eng.fs, Metrics::new(st.size, st.line_h));
     buf.set_wrap(Wrap::WordOrGlyph);
@@ -400,7 +425,7 @@ fn indent(buf: &Buffer, run: &LayoutRun) -> f32 {
 }
 
 /// Break `buf` into lines no wider than `width`, their `indent` included.
-fn wrap(fs: &mut FontSystem, buf: &mut Buffer, width: Option<f32>) {
+pub(crate) fn wrap(fs: &mut FontSystem, buf: &mut Buffer, width: Option<f32>) {
     buf.set_size(width, None);
     buf.shape_until_scroll(fs, false);
     let Some(width) = width else { return };
@@ -411,6 +436,11 @@ fn wrap(fs: &mut FontSystem, buf: &mut Buffer, width: Option<f32>) {
         buf.set_size(Some(width - most), None);
         buf.shape_until_scroll(fs, false);
     }
+}
+
+/// A span of plain text.
+pub(crate) fn plain_span(text: &str) -> Span {
+    Span { text: text.to_string(), ..Span::default() }
 }
 
 /// What a content text item needs to know about its text: `map` says where
@@ -435,7 +465,7 @@ fn span_map(spans: &[Span]) -> TextMap {
 }
 
 /// (widest line, total height) of a shaped buffer.
-fn measure(buf: &Buffer) -> (f32, f32) {
+pub(crate) fn measure(buf: &Buffer) -> (f32, f32) {
     buf.layout_runs().fold((0.0, 0.0), |(w, h): (f32, f32), run| {
         (w.max(run.line_w + indent(buf, &run)), h.max(run.line_top + run.line_height))
     })
@@ -454,7 +484,29 @@ impl Engine {
     /// `installed` is the result of `fonts::scan`.
     pub fn new(installed: Installed, highlighter: Highlighter, choice: &Choice) -> Engine {
         let (fs, fonts) = Fonts::new(installed, choice);
-        Engine { fs, fonts, swash: SwashCache::new(), highlighter, images: HashMap::new() }
+        Engine { fs, fonts, swash: SwashCache::new(), highlighter, images: HashMap::new(), diagrams: HashMap::new() }
+    }
+
+    pub fn system(&mut self) -> &mut FontSystem {
+        &mut self.fs
+    }
+
+    /// The diagram that Mermaid text `code` describes, with text of `em`
+    /// pixels. `None` if it is not supported. With `turned` a graph that
+    /// runs across the page runs down it (`None` for all others).
+    fn diagram(&mut self, code: &str, em: f32, turned: bool) -> Option<Rc<Diagram>> {
+        let key = (code.to_string(), (em * 64.0) as u32, turned);
+        if let Some(known) = self.diagrams.get(&key) {
+            return known.clone();
+        }
+        let drawn = mermaid::parse(code)
+            .and_then(|mut chart| (!turned || chart.turn()).then_some(chart))
+            .map(|chart| Rc::new(mermaid::draw(self, &chart, em)));
+        if self.diagrams.len() >= DIAGRAMS {
+            self.diagrams.clear();
+        }
+        self.diagrams.insert(key, drawn.clone());
+        drawn
     }
 
     /// Forget decoded images so edited files are picked up on reload.
@@ -525,6 +577,7 @@ struct Layout {
     /// Destinations of the links seen so far; text refers to them by index.
     links: Vec<String>,
     codes: Vec<CodeBlock>,
+    figures: Vec<Figure>,
     tables: Vec<TableBox>,
     /// The layer new items go on (see `Item::layer`).
     layer: u16,
@@ -714,6 +767,7 @@ impl Doc {
                 items: Vec::new(),
                 links: Vec::new(),
                 codes: Vec::new(),
+                figures: Vec::new(),
                 tables: Vec::new(),
                 layer: 0,
                 headings: Vec::new(),
@@ -906,6 +960,11 @@ impl Doc {
         // (Text that comes from nowhere, like that of an empty code block,
         // would all be put on the first line.)
         for (_, item, _, buf, content) in self.texts().filter(|(.., content)| !content.map.range().is_empty()) {
+            // (Diagrams follow below.)
+            let at = content.map.range().start;
+            if self.lay.figures.iter().any(|f| f.src.contains(&at)) {
+                continue;
+            }
             // (Nor does any part of a text come from outside the lines the
             // whole of it comes from.)
             let range = content.map.range();
@@ -923,6 +982,19 @@ impl Doc {
                 for line in from..=to.max(from) {
                     let Some(slot) = shown.get_mut(line as usize - 1) else { break };
                     *slot = Some(slot.map_or((top, bottom), |(t, b)| (t.min(top), b.max(bottom))));
+                }
+            }
+        }
+        // Where a label of a diagram is says little about where its line is
+        // in the block, so the lines of the block share its height evenly.
+        for figure in &self.lay.figures {
+            let first = self.lines.line_of(figure.src.start);
+            let last = self.lines.line_of(figure.src.end.saturating_sub(1).max(figure.src.start));
+            let share = figure.h / (last - first + 1) as f32;
+            for line in first..=last {
+                let top = figure.y + share * (line - first) as f32;
+                if let Some(slot) = shown.get_mut(line as usize - 1) {
+                    *slot = Some((top, top + share));
                 }
             }
         }
@@ -1391,16 +1463,17 @@ impl Doc {
 
     /// Where the text of code block `code` starts and ends.
     pub fn code_span(&self, code: usize) -> (Pos, Pos) {
-        let item = self.lay.codes[code].item as u32;
-        (Pos { item, offset: 0 }, Pos { item, offset: u32::MAX })
+        let block = &self.lay.codes[code];
+        (Pos { item: block.item as u32, offset: 0 }, Pos { item: block.last as u32, offset: u32::MAX })
     }
 
     /// The text of code block `code`, or with `fenced` the block as it is
     /// written in the source.
     pub fn code_text(&self, code: usize, fenced: bool) -> String {
         let block = &self.lay.codes[code];
-        match &self.lay.items[block.item].kind {
-            Kind::Text { buf, .. } if !fenced => buffer_text(buf),
+        match (&self.lay.items[block.item].kind, &block.text) {
+            (_, Some(text)) if !fenced => text.clone(),
+            (Kind::Text { buf, .. }, _) if !fenced => buffer_text(buf),
             _ => self.lay.source[block.src.start as usize..block.src.end as usize].trim_end().to_string(),
         }
     }
@@ -1860,6 +1933,9 @@ impl Layout {
         // An empty block has no text events; it is at the block itself.
         let src = if text.is_empty() { self.at.start..self.at.start } else { src };
         let map = TextMap::from_lines(text, &self.source, src);
+        if lang.eq_ignore_ascii_case("mermaid") && self.diagram_block(eng, text, &map) {
+            return;
+        }
         // Never wait for the highlighter: show the block now and let
         // `Doc::highlight` color it once the tokens are there.
         match eng.highlighter.try_get(lang, text) {
@@ -1937,8 +2013,98 @@ impl Layout {
         self.push_text(self.x + pad_x, y + pad_y, text_h, buf, fg, map, Join::Block);
         if code {
             let src = self.at.clone();
-            self.codes.push(CodeBlock { item: self.items.len() - 1, frame: [self.x, y, width, h], button, src });
+            let item = self.items.len() - 1;
+            self.codes.push(CodeBlock { item, last: item, text: None, frame: [self.x, y, width, h], button, src });
         }
+    }
+
+    /// A Mermaid diagram in place of its code. `map` says where `text` is in
+    /// the source. Returns false if it cannot be drawn.
+    ///
+    /// Like a table, one that does not fit the column grows out of it up to
+    /// the page; then its text gets smaller, as long as it is readable; and
+    /// then it scrolls sideways. Where nothing can scroll, a graph that is
+    /// too wide runs down the page instead, and what does not fit in any way
+    /// stays code.
+    fn diagram_block(&mut self, eng: &mut Engine, text: &str, map: &TextMap) -> bool {
+        let em = self.em;
+        let column = self.right - self.x;
+        let nested = !self.lists.is_empty() || !self.quotes.is_empty();
+        let page = if nested { column } else { (self.page_w - 2.0 * (1.2 * em).round()).max(column) };
+        // As large as fits, but no smaller than `least`.
+        let mut fit = |least: f32, turned: bool| {
+            let mut diagram = eng.diagram(text, em, turned)?;
+            let mut size = em;
+            while diagram.w > page && size > least {
+                // (Text does not shrink by exactly the same share.)
+                size = (size * page / diagram.w).min(size - 0.25).max(least);
+                diagram = eng.diagram(text, size, turned)?;
+            }
+            Some(diagram)
+        };
+        let diagram = match self.scroll_tables {
+            true => fit(0.75 * em, false),
+            false => [(0.6, false), (0.6, true), (0.4, false)]
+                .into_iter()
+                .find_map(|(least, turned)| fit(least * em, turned).filter(|d| d.w <= page)),
+        };
+        let Some(diagram) = diagram else { return false };
+        let (w, h) = (diagram.w, diagram.h);
+        let scrolls = self.scroll_tables && w > page;
+        let shown_w = if scrolls { page } else { w };
+        let y = self.place(eng, h, 1.1 * em, 1.1 * em, (em * BODY_LINE).round());
+        let x = match w <= column {
+            true => self.x + ((column - w) / 2.0).round(),
+            false if nested => self.x,
+            false => ((self.page_w - shown_w.min(page)) / 2.0).round(),
+        };
+        if w > column {
+            let number = self.tables.len() as u16 + 1;
+            self.layer = if scrolls { number } else { 0 };
+            self.tables.push(TableBox { x, y, w: shown_w, h, full_w: w, scroll: 0.0, head_h: 0.0, layer: self.layer });
+        }
+
+        for shape in &diagram.shapes {
+            let (bounds, theme) = (shape.path.bounds(), &self.theme);
+            // Lines are blended with the background once, so that they do
+            // not get darker where they meet.
+            let stroke = shape.stroke.map(|(ink, line)| (theme.solid(ink_color(theme, ink)), line));
+            let fill = shape.fill.map(|ink| ink_color(theme, ink));
+            let margin = stroke.map_or(0.0, |(_, line)| line);
+            let (top, bottom) = (bounds.top() - margin, bounds.bottom() + margin);
+            let kind = Kind::Shape { x, dy: top, path: shape.path.clone(), fill, stroke, dash: shape.dash };
+            self.push(y + top, bottom - top, kind);
+        }
+        let first = self.items.len();
+        for label in &diagram.labels {
+            let color = match label.ink {
+                Ink::Text => self.text_color(),
+                ink => ink_color(&self.theme, ink),
+            };
+            let (x, y, buf) = (x + label.x, y + label.y, label.buf.clone());
+            if label.text.pieces.is_empty() {
+                self.push_label(x, y, label.h, buf, color);
+                continue;
+            }
+            let source = |at: usize| map.to_source(at as u32);
+            let pieces = label.text.pieces.iter().map(|(len, src)| {
+                let end = if src.is_empty() { source(src.start) } else { source(src.end - 1) + 1 };
+                (*len, source(src.start)..end)
+            });
+            let join = if self.items.len() == first { Join::Block } else { Join::Line };
+            self.push_text(x, y, label.h, buf, color, TextMap::from_pieces(pieces), join);
+        }
+        self.layer = 0;
+        self.prefix.clear();
+        let src = self.at.clone();
+        self.covered = self.covered.max(src.end);
+        self.figures.push(Figure { y, h, src: src.clone() });
+        if self.items.len() > first {
+            let (item, last) = (first, self.items.len() - 1);
+            let frame = [x, y, shown_w, h];
+            self.codes.push(CodeBlock { item, last, text: Some(text.to_string()), frame, button: [0.0; 4], src });
+        }
+        true
     }
 
     fn image_block(&mut self, eng: &mut Engine, dest: &str, alt: &str) {
@@ -2108,6 +2274,27 @@ impl Layout {
         let outline = Kind::Outline { x, w: table_w, radius, line, color: self.theme.border };
         self.push(y, table_h, outline);
         self.layer = 0;
+    }
+}
+
+/// The color of something in a diagram.
+fn ink_color(theme: &Theme, ink: Ink) -> Rgba {
+    let fg = Rgb(theme.fg.0, theme.fg.1, theme.fg.2);
+    let pick = |dark: f32, light: f32| if theme.dark { dark } else { light };
+    match ink {
+        Ink::Text => theme.fg,
+        Ink::Dim => fg.alpha(0.68),
+        Ink::Fill(None) => theme.table_head,
+        Ink::Fill(Some(hue)) => hue.alpha(pick(0.2, 0.15)),
+        Ink::Outline(None) => fg.alpha(pick(0.38, 0.32)),
+        Ink::Outline(Some(hue)) => hue.mix(fg, 0.15).alpha(0.75),
+        Ink::Ground(None) => fg.alpha(pick(0.035, 0.022)),
+        Ink::Ground(Some(hue)) => hue.alpha(0.08),
+        Ink::Frame(None) => theme.border,
+        Ink::Frame(Some(hue)) => hue.alpha(0.45),
+        Ink::Edge => fg.alpha(0.55),
+        Ink::Guide => fg.alpha(0.24),
+        Ink::Series(i) => theme.series(i).opaque(),
     }
 }
 
@@ -2457,6 +2644,21 @@ impl Doc {
                     pb.line_to(x + half + side + s * 0.14, bottom);
                     if let Some(back) = pb.finish() {
                         pm.stroke_path(&back, &paint(*color), &stroke, shift, None);
+                    }
+                }
+                Kind::Shape { x, dy, path, fill, stroke, dash } => {
+                    let shift = shift.pre_translate(*x, item.y - dy);
+                    if let Some(fill) = fill {
+                        pm.fill_path(path, &paint(*fill), FillRule::Winding, shift, None);
+                    }
+                    if let Some((color, width)) = stroke {
+                        let stroke = Stroke {
+                            width: *width,
+                            line_join: tiny_skia::LineJoin::Round,
+                            dash: dash.and_then(|len| tiny_skia::StrokeDash::new(vec![len, len], 0.0)),
+                            ..Stroke::default()
+                        };
+                        pm.stroke_path(path, &paint(*color), &stroke, shift, None);
                     }
                 }
                 Kind::Image { x, img } => {
@@ -3327,5 +3529,147 @@ Last &amp; final paragraph.
         // Opaque coverage replaces the pixel.
         Canvas::blend(&mut px, Rgba(10, 20, 30, 255), 255);
         assert_eq!(px, [10, 20, 30, 255]);
+    }
+
+    const DIAGRAM: &str = "\
+Before.
+
+> ```mermaid
+> flowchart LR
+>   a[First step] -->|next| b(\"Second<br>step\")
+>   b --> c
+> ```
+
+After.
+";
+
+    #[test]
+    fn diagrams_are_part_of_the_page() {
+        let Some(mut eng) = engine() else { return };
+        let mut doc = layout(&mut eng, DIAGRAM, 900);
+        // Labels are found, and lead to where they are written.
+        assert_eq!(line_at(&doc, "First"), 5);
+        assert_eq!(line_at(&doc, "next"), 5);
+        assert!(find(&doc, "First").0 < find(&doc, "next").0 && find(&doc, "next").0 < find(&doc, "Second").0);
+        assert_eq!(doc.find("second").len(), 1);
+        let rects = doc.source_rects(DIAGRAM.find("First").unwrap() as u32, DIAGRAM.find(" step]").unwrap() as u32);
+        assert_eq!(rects.len(), 1);
+        assert!(within(rects[0], find(&doc, "First")));
+        // Copying gives the code, not the labels.
+        assert_eq!(doc.code_blocks(0.0, 1e6), [0]);
+        assert!(doc.code_text(0, false).starts_with("flowchart LR\n  a[First"));
+        assert!(doc.code_text(0, true).starts_with("```mermaid"));
+        let (from, to) = doc.code_span(0);
+        assert_eq!(doc.selected_text(from, to), "First step\nnext\nSecond\nstep\nc");
+        // The source's lines go down the page steadily.
+        let tops = doc.line_offsets();
+        assert!(tops[2..8].windows(2).all(|w| w[0] < w[1]), "{tops:?}");
+        // It draws something.
+        assert!(doc.render_page(&mut eng).is_some());
+    }
+
+    #[test]
+    fn diagrams_are_laid_out_once() {
+        let Some(mut eng) = engine() else { return };
+        layout(&mut eng, DIAGRAM, 900);
+        assert_eq!(eng.diagrams.len(), 1);
+        layout(&mut eng, DIAGRAM, 700);
+        assert_eq!(eng.diagrams.len(), 1);
+    }
+
+    #[test]
+    fn unsupported_diagrams_stay_code() {
+        let Some(mut eng) = engine() else { return };
+        let doc = layout(&mut eng, "```mermaid\ngantt\n  title Plan\n```\n", 900);
+        assert_eq!(doc.code_text(0, false), "gantt\n  title Plan");
+        find(&doc, "title Plan");
+    }
+
+    #[test]
+    fn wide_diagrams_shrink_then_scroll() {
+        let Some(mut eng) = engine() else { return };
+        let chain = |n: usize| {
+            let steps: Vec<String> = (0..n).map(|i| format!("n{i}[Step number {i}]")).collect();
+            format!("```mermaid\ngraph LR\n{}\n```\n", steps.join(" --> "))
+        };
+        // A little too wide: all of it shows.
+        let doc = layout(&mut eng, &chain(6), 900);
+        assert!(doc.tables().iter().all(|t| t.layer == 0 && t.w <= 900.0), "{:?}", doc.tables());
+        // Far too wide: it scrolls.
+        let mut doc = layout(&mut eng, &chain(20), 900);
+        let t = doc.tables()[0];
+        assert!(t.layer == 1 && t.full_w > t.w && t.w <= 900.0);
+        assert!(doc.scroll_table(0, 100.0));
+        // Where nothing can scroll it always fits.
+        let theme = Theme::opaque(true);
+        let opts = LayoutOpts { page_w: 900, font_px: 16.0, base_dir: PathBuf::from("."), theme, scroll_tables: false };
+        let mut doc = Doc::new(&mut eng, &chain(20), opts);
+        doc.advance(&mut eng, None, None);
+        assert!(doc.tables().iter().all(|t| t.full_w <= 900.0), "{:?}", doc.tables());
+        assert_eq!(doc.lay.figures.len(), 1);
+        assert!(find(&doc, "number 0").1 < find(&doc, "number 19").1);
+    }
+
+    /// The diagrams of the demo document that are supported.
+    fn demo_diagrams() -> impl Iterator<Item = &'static str> {
+        let blocks = include_str!("../examples/demo.md").split("```mermaid\n").skip(1);
+        blocks.filter_map(|block| block.split("```").next()).filter(|code| !code.starts_with("gantt"))
+    }
+
+    /// Whatever is typed while a diagram is edited must not bring down the
+    /// page: draw every sample with pieces missing.
+    #[test]
+    fn broken_diagrams_do_no_harm() {
+        let Some(mut eng) = engine() else { return };
+        let samples = demo_diagrams();
+        let mut seed = 7u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut drawn = 0;
+        for code in samples {
+            assert!(mermaid::parse(code).is_some(), "{code}");
+            for _ in 0..60 {
+                let chars: Vec<char> = code.chars().collect();
+                let (at, len) = (random(chars.len()), 1 + random(12));
+                let cut: String = chars[..at].iter().chain(chars[(at + len).min(chars.len())..].iter()).collect();
+                if let Some(chart) = mermaid::parse(&cut) {
+                    let d = mermaid::draw(&mut eng, &chart, 16.0);
+                    assert!(d.w.is_finite() && d.h.is_finite() && d.w > 0.0 && d.h > 0.0, "{cut}");
+                    drawn += 1;
+                }
+            }
+        }
+        assert!(drawn > 50);
+    }
+
+    /// `cargo test --release -- --ignored --nocapture diagram_speed`
+    #[test]
+    #[ignore = "a measurement"]
+    fn diagram_speed() {
+        let Some(mut eng) = engine() else { return };
+        let mut time = |name: &str, code: &str| {
+            mermaid::parse(code).map(|chart| mermaid::draw(&mut eng, &chart, 16.0)); // glyphs, fonts
+            let runs = 10;
+            let start = Instant::now();
+            let mut layout = std::time::Duration::ZERO;
+            for _ in 0..runs {
+                let chart = mermaid::parse(code).unwrap();
+                let start = Instant::now();
+                mermaid::draw(&mut eng, &chart, 16.0);
+                layout += start.elapsed();
+            }
+            println!("{name}: {:.2?}, of that parsing {:.2?}", start.elapsed() / runs, (start.elapsed() - layout) / runs);
+        };
+        for code in demo_diagrams() {
+            time(code.lines().next().unwrap(), code);
+        }
+        for (n, more) in [(30, 10), (100, 30), (200, 60), (400, 400)] {
+            let mut code = "graph TD\n".to_string();
+            (1..n).for_each(|i| code += &format!("n{}[Node {}] --> n{i}[Node {i}]\n", i * 7 / 10, i * 7 / 10));
+            (0..more).for_each(|i| code += &format!("n{} -->|e{i}| n{}\n", i * 37 % n, i * 91 % n));
+            time(&format!("{n} nodes, {} edges", n - 1 + more), &code);
+        }
     }
 }
