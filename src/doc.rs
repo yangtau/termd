@@ -3030,6 +3030,8 @@ Last &amp; final paragraph.
         let mut doc = layout(&mut eng, &table(30, 3), 1600);
         let t = doc.tables()[0];
         // The last column is out of sight until the table is scrolled.
+        let first = doc.block_at(before(&doc, "word0x0"));
+        assert!(doc.selected_text(first.0, first.1).contains("word0x0"));
         let (x, y) = find(&doc, "word29x0");
         assert!(x > t.x + t.w);
         assert!(doc.scroll_table(0, 1e9));
@@ -3048,8 +3050,7 @@ Last &amp; final paragraph.
         assert_eq!(layer, t.layer);
         assert!((rect[0] - (x - scroll)).abs() < 12.0 && rect[0] + rect[2] <= t.x + t.w + 0.5);
         // The first column is out of sight now: nothing of it is highlighted.
-        let (from, to) = doc.block_at(before(&doc, "word0x0"));
-        assert!(doc.selection_rects(from, to, 0.0, doc.height() as f32).is_empty());
+        assert!(doc.selection_rects(first.0, first.1, 0.0, doc.height() as f32).is_empty());
         // Beside the table, at the height of its rows, nothing is "inside".
         assert!(!doc.hit(t.x - 5.0, y).unwrap().inside);
     }
